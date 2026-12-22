@@ -2458,6 +2458,61 @@ void dispatch_qmv(
       mode);
 }
 
+// Number of leading rows to compute separately so that the remaining rows run
+// on qmv_mma instead of a mostly padded 32-row qmm tile. Returns 0 for no
+// split.
+inline int qmm_t_split_rows(
+    const array& x,
+    const array& w,
+    const array& scales,
+    QuantizationMode mode,
+    int group_size,
+    int bits,
+    int M,
+    int N,
+    int K,
+    metal::Device& d) {
+  // Only affine weights on gen 15+ GPUs without NAX.
+  if (mode != QuantizationMode::Affine || metal::is_nax_available() ||
+      d.get_architecture_gen() < 15 || d.get_architecture().back() == 'd') {
+    return 0;
+  }
+  // Smaller products do not gain enough to pay for the second dispatch.
+  if (int64_t(N) * K < (int64_t(1) << 22)) {
+    return 0;
+  }
+  // With a small K, 9 to 16 rows cost about as much as the padding they save.
+  int max_tail = (K >= 2048) ? 16 : 8;
+  int tail = M % 32;
+  int head = 0;
+  if (M > 16 && M <= 24) {
+    head = 16;
+  } else if (M > 32 && tail > 0 && tail <= max_tail) {
+    head = M - tail;
+  }
+  // The checks on shape and alignment are the same for any 16 rows.
+  if (head == 0 ||
+      !use_qmv_mma(x, w, scales, mode, group_size, bits, 16, N, K, d)) {
+    return 0;
+  }
+  return head;
+}
+
+// A view of rows [start, start + rows) of a row contiguous matrix.
+inline array slice_rows(const array& a, int start, int rows, int cols) {
+  array out({rows, cols}, a.dtype(), nullptr, {});
+  size_t size = static_cast<size_t>(rows) * cols;
+  out.copy_shared_buffer(
+      a,
+      {cols, 1},
+      {/* contiguous = */ true,
+       /* row_contiguous = */ true,
+       /* col_contiguous = */ rows == 1 || cols == 1},
+      size,
+      static_cast<int64_t>(start) * cols);
+  return out;
+}
+
 // Routes a product with transposed quantized weights by its number of rows.
 void dispatch_qmm_t(
     const array& x,
@@ -2496,6 +2551,34 @@ void dispatch_qmm_t(
         d,
         s,
         mode);
+    return;
+  }
+
+  // Split off a few trailing rows rather than pad them to a full qmm tile.
+  if (int head = non_batched
+          ? qmm_t_split_rows(x, w, scales, qmode, group_size, bits, M, N, K, d)
+          : 0;
+      head > 0) {
+    for (auto [start, rows] : {std::pair{0, head}, std::pair{head, M - head}}) {
+      array x_rows = slice_rows(x, start, rows, K);
+      array out_rows = slice_rows(out, start, rows, N);
+      dispatch_qmm_t(
+          x_rows,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out_rows,
+          group_size,
+          bits,
+          non_batched,
+          rows,
+          N,
+          K,
+          d,
+          s,
+          qmode);
+    }
     return;
   }
 
