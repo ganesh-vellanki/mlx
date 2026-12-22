@@ -2458,6 +2458,53 @@ void dispatch_qmv(
       mode);
 }
 
+// Number of leading rows to run on qmm when the remaining rows run on qmv_mma,
+// 16 at a time. Returns M for no split.
+inline int qmm_t_head_rows(
+    const array& x,
+    const array& w,
+    const array& scales,
+    QuantizationMode mode,
+    int group_size,
+    int bits,
+    int M,
+    int N,
+    int K,
+    metal::Device& d) {
+  // Only affine weights on gen 15+ GPUs without NAX.
+  if (mode != QuantizationMode::Affine || metal::is_nax_available() ||
+      d.get_architecture_gen() < 15 || d.get_architecture().back() == 'd') {
+    return M;
+  }
+  // The checks on shape and alignment are the same for any 16 rows.
+  if (M <= 16 ||
+      !use_qmv_mma(x, w, scales, mode, group_size, bits, 16, N, K, d)) {
+    return M;
+  }
+  // Up to 56 rows qmv_mma is also faster for the full 32-row qmm tiles.
+  if (M <= 56) {
+    return 0;
+  }
+  // With more than 24 rows in it, the last qmm tile is worth the padding.
+  int tail = M % 32;
+  return (tail <= 24) ? M - tail : M;
+}
+
+// A view of rows [start, start + rows) of a row contiguous matrix.
+inline array slice_rows(const array& a, int start, int rows, int cols) {
+  array out({rows, cols}, a.dtype(), nullptr, {});
+  size_t size = static_cast<size_t>(rows) * cols;
+  out.copy_shared_buffer(
+      a,
+      {cols, 1},
+      {/* contiguous = */ true,
+       /* row_contiguous = */ true,
+       /* col_contiguous = */ rows == 1 || cols == 1},
+      size,
+      static_cast<int64_t>(start) * cols);
+  return out;
+}
+
 // Routes a product with transposed quantized weights by its number of rows.
 void dispatch_qmm_t(
     const array& x,
@@ -2496,6 +2543,57 @@ void dispatch_qmm_t(
         d,
         s,
         mode);
+    return;
+  }
+
+  // Run trailing rows on qmv_mma rather than pad them to a full qmm tile.
+  int head = non_batched
+      ? qmm_t_head_rows(x, w, scales, qmode, group_size, bits, M, N, K, d)
+      : M;
+  if (head < M) {
+    // The parts write disjoint rows, so they need no barriers in between. Each
+    // part must be a single dispatch, which rules out qmm_splitk.
+    auto concurrent_ctx = metal::get_command_encoder(s).start_concurrent();
+    if (head > 0) {
+      array x_rows = slice_rows(x, 0, head, K);
+      array out_rows = slice_rows(out, 0, head, N);
+      qmm(x_rows,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out_rows,
+          true,
+          group_size,
+          bits,
+          head,
+          N,
+          K,
+          d,
+          s,
+          mode);
+    }
+    for (int start = head; start < M; start += 16) {
+      int rows = std::min(16, M - start);
+      array x_rows = slice_rows(x, start, rows, K);
+      array out_rows = slice_rows(out, start, rows, N);
+      dispatch_qmm_t(
+          x_rows,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out_rows,
+          group_size,
+          bits,
+          non_batched,
+          rows,
+          N,
+          K,
+          d,
+          s,
+          qmode);
+    }
     return;
   }
 

@@ -873,9 +873,11 @@ class TestQuantized(mlx_tests.MLXTestCase):
         K, N = 2560, 1024
         # Keep M at or above get_qmv_batch_limit on all devices. Below it the
         # qmv kernel runs, which dequantizes in float32 and not in the input type.
-        for mode, dtype, M in product(
-            ["affine", "mxfp4"], [mx.bfloat16, mx.float16], [25, 33, 65]
-        ):
+        # Affine products of these sizes also run partly on qmv_mma, unless the
+        # last 32-row tile is full or nearly so.
+        rows = {"affine": [64, 89, 121], "mxfp4": [25, 33, 65]}
+        for mode, dtype, i in product(rows, [mx.bfloat16, mx.float16], range(3)):
+            M = rows[mode][i]
             with self.subTest(mode=mode, dtype=dtype, M=M):
                 k1, k2 = mx.random.split(mx.random.key(0))
                 x = mx.random.normal((M, K), key=k1).astype(dtype)
@@ -1101,6 +1103,41 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     bits=bits,
                 )
                 self.assertLess(rel_err(out, y_ref), tol)
+
+    def test_affine_qmm_split_rows(self):
+        # Row counts that do not fill the 32-row qmm tiles, which may be computed
+        # in several parts, and their neighbors.
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        mx.random.seed(0)
+
+        def check(x, wq, w_hat, gs, bits):
+            y_ref = (x @ w_hat.T).astype(mx.float32)
+            y = mx.quantized_matmul(x, *wq, group_size=gs, bits=bits)
+            self.assertEqual(y.shape, y_ref.shape)
+            tol = 1e-5 if x.dtype == mx.float32 else 3e-2
+            err = mx.abs(y.astype(mx.float32) - y_ref).max(axis=-1)
+            # Check every row on its own scale.
+            self.assertTrue(mx.all(err < tol * mx.abs(y_ref).max(axis=-1)).item())
+
+        rows = [16, 17, 18, 19, 20, 28, 32, 33, 40, 48, 50, 56, 57]
+        rows += [64, 65, 67, 72, 80, 88, 89, 96, 97]
+        for (K, N), bits, gs, dtype in product(
+            [(1024, 1040), (512, 4096), (1024, 4128), (4224, 4128)],
+            [4, 8],
+            [32, 64],
+            [mx.bfloat16, mx.float32],
+        ):
+            w = mx.random.normal((N, K), dtype=dtype)
+            wq = mx.quantize(w, group_size=gs, bits=bits)
+            w_hat = mx.dequantize(*wq, group_size=gs, bits=bits)
+            x_all = (mx.random.normal((max(rows) + 1, K)) / K**0.5).astype(dtype)
+            for M in rows:
+                with self.subTest(M=M, N=N, K=K, bits=bits, gs=gs, dtype=dtype):
+                    check(x_all[:M], wq, w_hat, gs, bits)
+            # Leading dimensions collapse into rows, and x may have an offset.
+            check(x_all[1:41, None], wq, w_hat, gs, bits)
+            check(x_all[1:41].reshape(2, 20, K), wq, w_hat, gs, bits)
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_qmm_int8(self):
