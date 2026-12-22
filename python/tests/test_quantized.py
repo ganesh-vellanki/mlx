@@ -873,9 +873,11 @@ class TestQuantized(mlx_tests.MLXTestCase):
         K, N = 2560, 1024
         # Keep M at or above get_qmv_batch_limit on all devices. Below it the
         # qmv kernel runs, which dequantizes in float32 and not in the input type.
-        for mode, dtype, M in product(
-            ["affine", "mxfp4"], [mx.bfloat16, mx.float16], [25, 33, 65]
-        ):
+        # Affine products of these sizes also run partly on qmv_mma, unless the
+        # last 32-row tile is full or nearly so.
+        rows = {"affine": [64, 89, 121], "mxfp4": [25, 33, 65]}
+        for mode, dtype, i in product(rows, [mx.bfloat16, mx.float16], range(3)):
+            M = rows[mode][i]
             with self.subTest(mode=mode, dtype=dtype, M=M):
                 k1, k2 = mx.random.split(mx.random.key(0))
                 x = mx.random.normal((M, K), key=k1).astype(dtype)
@@ -1103,8 +1105,8 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertLess(rel_err(out, y_ref), tol)
 
     def test_affine_qmm_split_rows(self):
-        # Row counts just past a multiple of the 32-row qmm tile, which may be
-        # computed in two parts, and their neighbors.
+        # Row counts that do not fill the 32-row qmm tiles, which may be computed
+        # in several parts, and their neighbors.
         if mx.default_device() == mx.cpu:
             self.skipTest("Covers GPU kernels only")
         mx.random.seed(0)
@@ -1118,7 +1120,8 @@ class TestQuantized(mlx_tests.MLXTestCase):
             # Check every row on its own scale.
             self.assertTrue(mx.all(err < tol * mx.abs(y_ref).max(axis=-1)).item())
 
-        rows = [16, 17, 18, 19, 20, 24, 25, 32, 33, 34, 35, 40, 48, 49, 64, 65, 80, 81]
+        rows = [16, 17, 18, 19, 20, 28, 32, 33, 40, 48, 50, 56, 57]
+        rows += [64, 65, 67, 72, 80, 88, 89, 96, 97]
         for (K, N), bits, gs, dtype in product(
             [(1024, 1040), (512, 4096), (1024, 4128), (4224, 4128)],
             [4, 8],
