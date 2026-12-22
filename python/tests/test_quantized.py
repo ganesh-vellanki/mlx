@@ -1118,7 +1118,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
             # Check every row on its own scale.
             self.assertTrue(mx.all(err < tol * mx.abs(y_ref).max(axis=-1)).item())
 
-        rows = [16, 17, 20, 24, 25, 32, 33, 40, 48, 49, 64, 65, 80, 81]
+        rows = [16, 17, 18, 19, 20, 24, 25, 32, 33, 34, 35, 40, 48, 49, 64, 65, 80, 81]
         for (K, N), bits, gs, dtype in product(
             [(1024, 1040), (512, 4096), (4224, 4128)],
             [4, 8],

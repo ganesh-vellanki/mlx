@@ -2458,9 +2458,9 @@ void dispatch_qmv(
       mode);
 }
 
-// Number of leading rows to compute separately so that the remaining rows run
-// on qmv_mma instead of a mostly padded 32-row qmm tile. Returns 0 for no
-// split.
+// Number of leading rows to compute separately so that the remaining rows are
+// not padded to a full 32-row qmm tile. 4 or more remaining rows run on
+// qmv_mma, fewer on the qmv kernels. Returns 0 for no split.
 inline int qmm_t_split_rows(
     const array& x,
     const array& w,
